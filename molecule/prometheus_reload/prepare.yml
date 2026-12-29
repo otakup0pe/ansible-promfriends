@@ -1,0 +1,14 @@
+---
+- import_playbook: ../container_context/prepare.yml
+
+- name: Make the fixture TLS key readable by the metrics services
+  hosts: all
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Grant the nested Docker group read access to the test key
+      ansible.builtin.file:
+        path: /opt/prometheus/etc/server.key
+        owner: root
+        group: docker
+        mode: "0640"

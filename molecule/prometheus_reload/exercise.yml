@@ -1,0 +1,132 @@
+---
+- name: Keep the previous live generation
+  ansible.builtin.set_fact:
+    reload_fixture_before: "{{ reload_fixture_observation }}"
+    reload_fixture_rejected: false
+
+- name: Apply one desired generation
+  block:
+    - name: Reconcile the real Promfriends role
+      ansible.builtin.include_role:
+        name: "{{ reload_fixture_role }}"
+      vars:
+        prometheus_scrape_interval: 17s
+        reload_fixture_guarded_rule_expr: "{{ reload_fixture_case.guarded_rule_expr | default('') }}"
+        prometheus_log_level: "{{ reload_fixture_case.log_level | default('info') }}"
+        alertmanager_root_receiver: "{{ reload_fixture_case.receiver | default('nothing') }}"
+        promfriends_rule_sweep: "{{ reload_fixture_case.outcome != 'reject' }}"
+        promfriends_rule_configs:
+          - template: "{{ reload_fixture_pending_template }}"
+          - template: "{{ reload_fixture_extra_template }}"
+            state: "{{ reload_fixture_case.extra_rule | default('absent') }}"
+  rescue:
+    - name: Accept only a fail-closed aggregate validation failure
+      ansible.builtin.assert:
+        that:
+          - reload_fixture_case.outcome == 'reject'
+          - ansible_failed_task.name == 'validate complete Prometheus configuration'
+        fail_msg: "Unexpected failing task: {{ ansible_failed_task.name }}"
+
+    - name: Record the expected rejection
+      ansible.builtin.set_fact:
+        reload_fixture_rejected: true
+
+- name: Require the expected validation result
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_rejected == (reload_fixture_case.outcome == 'reject')
+
+- name: Read the resulting live generation
+  ansible.builtin.include_tasks: observe.yml
+
+- name: Wait for every loaded group to finish startup restoration
+  ansible.builtin.uri:
+    url: "{{ reload_fixture_prometheus_url }}/metrics"
+    ca_path: "{{ reload_fixture_config }}/ca.crt"
+    client_cert: "{{ reload_fixture_config }}/server.crt"
+    client_key: "{{ reload_fixture_config }}/server.key"
+    return_content: true
+    use_proxy: false
+  register: reload_fixture_restored_groups
+  vars:
+    reload_fixture_loaded_group_labels: >-
+      {{ reload_fixture_prometheus.results[1].json.data.groups
+         | json_query('[].[file, name]') | map('join', ';') | list }}
+    reload_fixture_restore_metric_pattern: '(?m)^prometheus_rule_group_last_restore_duration_seconds\{rule_group="([^"]+)"\}\s'
+  until:
+    - reload_fixture_restored_groups.status | default(0) == 200
+    - >-
+      reload_fixture_loaded_group_labels
+      | difference(reload_fixture_restored_groups.content | default('')
+                   | regex_findall(reload_fixture_restore_metric_pattern))
+      | length == 0
+  retries: 30
+  delay: 1
+  when: reload_fixture_case.outcome == 'restart'
+
+- name: Require the expected live configuration and rules
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_observation.prometheus_config.global.scrape_interval == '17s'
+      - "'ReloadFixturePending' in reload_fixture_observation.prometheus_rule_names"
+      - >-
+        ('reload_fixture_added' in reload_fixture_observation.prometheus_rule_names)
+        == (reload_fixture_case.extra_rule | default('absent') == 'present'
+            and reload_fixture_case.outcome != 'reject')
+      - reload_fixture_observation.alertmanager_receiver == (reload_fixture_case.receiver | default('nothing'))
+      - reload_fixture_observation.alertmanager_id == reload_fixture_before.alertmanager_id
+      - reload_fixture_observation.alertmanager_started_at == reload_fixture_before.alertmanager_started_at
+
+- name: Require the guarded rule generation to be live in the original file
+  vars:
+    reload_fixture_expected_guarded_expr: "{{ reload_fixture_case.guarded_rule_expr | default('') }}"
+    reload_fixture_live_guarded_groups: >-
+      {{ reload_fixture_prometheus.results[1].json.data.groups
+         | selectattr('name', 'equalto', 'guarded-fixture') | list }}
+  ansible.builtin.assert:
+    that:
+      - >-
+        reload_fixture_live_guarded_groups | length
+        == (1 if reload_fixture_expected_guarded_expr else 0)
+      - >-
+        not reload_fixture_expected_guarded_expr
+        or (reload_fixture_live_guarded_groups[0].file == '/etc/prometheus/pending_rule.yml'
+            and reload_fixture_live_guarded_groups[0].rules[0].query == reload_fixture_expected_guarded_expr)
+
+- name: Require hot reload to preserve the existing process and pending alert
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_observation.prometheus_id == reload_fixture_before.prometheus_id
+      - reload_fixture_observation.prometheus_started_at == reload_fixture_before.prometheus_started_at
+      - reload_fixture_observation.pending_since == reload_fixture_before.pending_since
+  when: reload_fixture_case.outcome not in ['recreate', 'restart']
+
+- name: Require the reload metric to advance
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_observation.prometheus_reload_at | float > reload_fixture_before.prometheus_reload_at | float
+  when: reload_fixture_case.outcome == 'reload'
+
+- name: Require the previous Prometheus generation to remain loaded
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_observation.prometheus_reload_at == reload_fixture_before.prometheus_reload_at
+      - reload_fixture_observation.prometheus_config == reload_fixture_before.prometheus_config
+      - reload_fixture_observation.prometheus_rule_names == reload_fixture_before.prometheus_rule_names
+  when: reload_fixture_case.outcome in ['unchanged', 'reject']
+
+- name: Require a recreated container to start with the requested argv
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_observation.prometheus_id != reload_fixture_before.prometheus_id
+      - reload_fixture_observation.prometheus_started_at != reload_fixture_before.prometheus_started_at
+      - "'--log.level=debug' in reload_fixture_observation.prometheus_argv"
+  when: reload_fixture_case.outcome == 'recreate'
+
+- name: Require the guarded addition to restart the same container
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_observation.prometheus_id == reload_fixture_before.prometheus_id
+      - reload_fixture_observation.prometheus_started_at != reload_fixture_before.prometheus_started_at
+      - reload_fixture_observation.prometheus_argv == reload_fixture_before.prometheus_argv
+  when: reload_fixture_case.outcome == 'restart'

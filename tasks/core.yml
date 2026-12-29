@@ -123,9 +123,9 @@
         group: "{{prometheus_container_group}}"
         mode: "0660"
         validate: "/opt/prometheus/bin/promtool-wrapper check-config %s"
-      register: prom_config
       # Rendered scrape configs may contain credentials.
       no_log: "{{ ansible_verbosity|int < 4 }}"
+      register: prom_config
 
     - name: "generate rule files"
       template:
@@ -149,6 +149,16 @@
 
     - include_tasks: "rule_cleanup.yml"
 
+    - name: "validate complete Prometheus configuration"
+      ansible.builtin.command:
+        argv:
+          - "{{promfriends_bin_path}}/promtool-wrapper"
+          - "check-config"
+          - "{{promfriends_config_path}}/prometheus.yml"
+      changed_when: false
+      no_log: true
+      when: not ansible_check_mode
+
     - include_tasks: "docker.yml"
       vars:
         context: "{{prometheus_docker_name}}"
@@ -166,15 +176,28 @@
           --config.file=/etc/prometheus/prometheus.yml
           --storage.tsdb.path=/prometheus
           --web.config.file=/web_config.yml
+          --web.enable-lifecycle
           --log.level={{prometheus_log_level}}
           --rules.alert.for-grace-period={{prometheus_for_grace_period}}
           --web.listen-address={{prometheus_address}}:{{prometheus_port}}
-        changed: "{{prom_config.changed|default(false) \
-        or promfriends_certs_changed \
-        or promfriends_web_config.changed|default(false) \
-        or promfriends_update_rules.changed|default(false) \
-        or promfriends_remove_rules.changed|default(false) \
-        or promfriends_sweep_rules.changed|default(false)}}"
+        changed: "{{promfriends_certs_changed or promfriends_web_config.changed|default(false)}}"
+        promfriends_reload_enabled: true
+
+    - name: "apply validated Prometheus configuration to the running container"
+      include_tasks: "reload.yml"
+      vars:
+        promfriends_reload_component: "prometheus"
+        promfriends_reload_directory: "{{promfriends_config_path}}"
+        promfriends_reload_patterns:
+          - "prometheus.yml"
+          - "*_rule.yml"
+        promfriends_reload_port: "{{prometheus_port}}"
+        promfriends_reload_files_changed: >-
+          {{ prom_config.changed | default(false)
+             or promfriends_update_rules.changed | default(false)
+             or promfriends_remove_rules.changed | default(false)
+             or promfriends_sweep_rules.changed | default(false) }}
+      when: not ansible_check_mode
 
     - name: "ensure prometheus container is running"
       uri:

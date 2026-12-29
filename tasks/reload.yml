@@ -1,0 +1,138 @@
+---
+- name: "find active {{promfriends_reload_component}} configuration files"
+  ansible.builtin.find:
+    paths: "{{promfriends_reload_directory}}"
+    patterns: "{{promfriends_reload_patterns}}"
+    file_type: "file"
+    get_checksum: true
+  register: _promfriends_reload_files
+  no_log: true
+
+- name: "identify the {{promfriends_reload_component}} configuration generation"
+  ansible.builtin.set_fact:
+    _promfriends_reload_manifest: >-
+      {{ _promfriends_reload_files.files | sort(attribute='path')
+         | json_query('[].{path:path,checksum:checksum}') }}
+    _promfriends_reload_started_at: "{{_promfriends_container_after.container.State.StartedAt}}"
+    _promfriends_reload_restarted: false
+    _promfriends_reload_marker: "{{promfriends_config_path}}/.{{promfriends_reload_component}}-loaded-sha256"
+    _promfriends_reload_url: >-
+      https://{{inventory_hostname}}:{{promfriends_reload_port}}{{promfriends_reload_route_prefix | default('')}}
+    _promfriends_reload_same_process: >-
+      {{ (_promfriends_container_before.container | default({}, true)).get('Id') == _promfriends_container_after.container.Id
+         and (_promfriends_container_before.container | default({}, true)).get('State', {}).get('StartedAt')
+         == _promfriends_container_after.container.State.StartedAt }}
+  no_log: true
+
+- name: "check for an applied {{promfriends_reload_component}} generation"
+  ansible.builtin.stat:
+    path: "{{_promfriends_reload_marker}}"
+    get_checksum: false
+  register: _promfriends_reload_marker_stat
+
+- name: "read the last applied {{promfriends_reload_component}} generation"
+  ansible.builtin.slurp:
+    src: "{{_promfriends_reload_marker}}"
+  register: _promfriends_reload_applied
+  when: _promfriends_reload_marker_stat.stat.exists
+
+- name: "activate changed {{promfriends_reload_component}} configuration"
+  when: >-
+    promfriends_reload_files_changed | bool
+    or _promfriends_reload_generation
+      != (_promfriends_reload_applied.content | default('') | b64decode | trim)
+  vars:
+    _promfriends_reload_generation: >-
+      {{ [_promfriends_container_after.container.Id,
+          _promfriends_reload_started_at, _promfriends_reload_manifest] | to_json | hash('sha256') }}
+  module_defaults:
+    ansible.builtin.uri:
+      ca_path: "{{promfriends_config_path}}/ca.crt"
+      client_cert: "{{promfriends_config_path}}/server.crt"
+      client_key: "{{promfriends_config_path}}/server.key"
+  block:
+    # Rewriting previously applied bytes can still require reload after a manual change.
+    - name: "invalidate the marker before reapplying the same generation"
+      ansible.builtin.file:
+        path: "{{_promfriends_reload_marker}}"
+        state: "absent"
+      when: >-
+        _promfriends_reload_generation
+          == (_promfriends_reload_applied.content | default('') | b64decode | trim)
+
+    - name: "preserve startup restore coverage for Prometheus rule groups"
+      include_tasks: "restore_guard.yml"
+      when:
+        - promfriends_reload_component == "prometheus"
+        - _promfriends_reload_same_process | bool
+        - prometheus_restart_on_new_rule_groups | bool
+
+    - name: "reload the existing Prometheus process"
+      when:
+        - promfriends_reload_component == "prometheus"
+        - _promfriends_reload_same_process | bool
+        - not _promfriends_reload_restarted | bool
+      block:
+        - name: "read the previous Prometheus reload result"
+          ansible.builtin.uri:
+            url: "{{_promfriends_reload_url}}/metrics"
+            return_content: true
+          register: _promfriends_reload_before
+          no_log: true
+
+        - name: "reload Prometheus over its authenticated HTTP endpoint"
+          ansible.builtin.uri:
+            url: "{{_promfriends_reload_url}}/-/reload"
+            method: "POST"
+            status_code: 200
+            use_proxy: false
+          changed_when: true
+
+        - name: "wait for Prometheus to acknowledge the new configuration"
+          ansible.builtin.uri:
+            url: "{{_promfriends_reload_url}}/metrics"
+            return_content: true
+          register: _promfriends_reload_after
+          vars:
+            _promfriends_reload_timestamp_pattern: '(?m)^prometheus_config_last_reload_success_timestamp_seconds\s+(\S+)$'
+          until:
+            - _promfriends_reload_after.status | default(0) == 200
+            - >-
+              (_promfriends_reload_after.content | default('')
+               | regex_findall('(?m)^prometheus_config_last_reload_successful\s+1(?:\.0+)?$')
+               | length) == 1
+            - >-
+              (_promfriends_reload_after.content | default('')
+               | regex_findall(_promfriends_reload_timestamp_pattern) | first | default(0) | float)
+              > (_promfriends_reload_before.content
+                 | regex_findall(_promfriends_reload_timestamp_pattern) | first | default(0) | float)
+          retries: 30
+          delay: 1
+          no_log: true
+
+    - name: "reload the existing Alertmanager process"
+      ansible.builtin.uri:
+        url: "{{_promfriends_reload_url}}/-/reload"
+        method: "POST"
+        status_code: 200
+      changed_when: true
+      no_log: true
+      when:
+        - promfriends_reload_component == "alertmanager"
+        - _promfriends_reload_same_process | bool
+
+    - name: "wait for {{promfriends_reload_component}} readiness"
+      ansible.builtin.uri:
+        url: "{{_promfriends_reload_url}}/-/ready"
+      register: _promfriends_reload_ready
+      until: _promfriends_reload_ready.status | default(0) == 200
+      retries: 60
+      delay: 5
+
+    - name: "record the applied {{promfriends_reload_component}} configuration generation"
+      ansible.builtin.copy:
+        content: "{{_promfriends_reload_generation}}\n"
+        dest: "{{_promfriends_reload_marker}}"
+        owner: "root"
+        group: "root"
+        mode: "0600"

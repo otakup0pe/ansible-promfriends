@@ -1,4 +1,21 @@
 ---
+- name: "inspect running container before reconciliation"
+  become: false
+  delegate_to: "localhost"
+  community.docker.docker_container_info:
+    name: "{{context}}"
+    docker_host: "tcp://{{promfriends_docker_host}}:2376"
+    ca_cert: "{{promfriends_docker_cacert_path}}"
+    client_key: "{{promfriends_docker_key_path}}"
+    client_cert: "{{promfriends_docker_cert_path}}"
+    tls_hostname: "{{promfriends_docker_host}}"
+    validate_certs: true
+  register: _promfriends_container_before
+  no_log: true
+  when:
+    - promfriends_reload_enabled | default(false) | bool
+    - not ansible_check_mode
+
 - name: "run container {{context}}"
   become: false
   delegate_to: "localhost"
@@ -40,5 +57,6 @@
     groups: "{{[prometheus_container_gid] + container_groups|default([])}}"
     log_driver: "{{promfriends_logdriver}}"
     log_options: "{{promfriends_logoptions}}"
+  register: _promfriends_container_after
 
 - include_tasks: "docker_cleanup.yml"

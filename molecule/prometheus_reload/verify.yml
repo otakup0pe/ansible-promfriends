@@ -1,0 +1,159 @@
+---
+- name: Verify change-specific reload and recreation behavior
+  hosts: all
+  become: true
+  gather_facts: true
+  vars_files:
+    - vars.yml
+  vars:
+    reload_fixture_bad_rule: "{{ reload_fixture_config }}/invalid_fixture_rule.yml"
+  tasks:
+    - name: Read the initial live generation
+      ansible.builtin.include_tasks: observe.yml
+
+    - name: Confirm the initial generation
+      ansible.builtin.assert:
+        that:
+          - reload_fixture_observation.prometheus_config.global.scrape_interval == '15s'
+          - reload_fixture_observation.prometheus_rule_names == ['ReloadFixturePending']
+          - reload_fixture_observation.alertmanager_receiver == 'nothing'
+
+    - name: Exercise independent change types through the role
+      ansible.builtin.include_tasks: exercise.yml
+      loop:
+        - name: Config only
+          outcome: reload
+        - name: Add a rule
+          outcome: reload
+          extra_rule: present
+        - name: Remove a rule
+          outcome: reload
+        - name: Unchanged
+          outcome: unchanged
+        - name: Alertmanager configuration only
+          outcome: unchanged
+          receiver: alternate
+        - name: Structural Prometheus argv drift
+          outcome: recreate
+          receiver: alternate
+          log_level: debug
+      loop_control:
+        loop_var: reload_fixture_case
+        label: "{{ reload_fixture_case.name }}"
+
+    - name: Change the receiver outside the role
+      ansible.builtin.replace:
+        path: "{{ reload_fixture_config }}/alertmanager-config/alertmanager.yml"
+        regexp: '^  receiver: "alternate"$'
+        replace: '  receiver: "nothing"'
+
+    - name: Load the manual change
+      ansible.builtin.uri:
+        url: "{{ reload_fixture_alertmanager_url }}/-/reload"
+        method: POST
+        status_code: 200
+        ca_path: "{{ reload_fixture_config }}/ca.crt"
+        client_cert: "{{ reload_fixture_config }}/server.crt"
+        client_key: "{{ reload_fixture_config }}/server.key"
+        use_proxy: false
+
+    - name: Observe the manual configuration change
+      ansible.builtin.include_tasks: observe.yml
+
+    - name: Require the manual receiver to be live
+      ansible.builtin.assert:
+        that:
+          - reload_fixture_observation.alertmanager_receiver == 'nothing'
+
+    - name: Reload restored managed config even when it matches the applied marker
+      ansible.builtin.include_tasks: exercise.yml
+      vars:
+        reload_fixture_case:
+          outcome: unchanged
+          receiver: alternate
+          log_level: debug
+
+    - name: Exercise rejection after a valid rule has been installed
+      block:
+        # Existing template validators have no reason to revalidate the
+        # unchanged main config. The new managed rule itself is valid.
+        - name: Introduce a malformed unmanaged rule into the live glob
+          ansible.builtin.copy:
+            content: "groups: [\n"
+            dest: "{{ reload_fixture_bad_rule }}"
+            mode: "0644"
+
+        - name: Verify invalid aggregate rejection
+          ansible.builtin.include_tasks: exercise.yml
+          vars:
+            reload_fixture_case:
+              outcome: reject
+              receiver: alternate
+              log_level: debug
+              extra_rule: present
+
+        - name: Inspect the valid rule rendered before aggregate validation
+          ansible.builtin.stat:
+            path: "{{ reload_fixture_config }}/extra_rule.yml"
+          register: reload_fixture_installed_rule
+
+        - name: Require the valid rule to be staged on disk
+          ansible.builtin.assert:
+            that:
+              - reload_fixture_installed_rule.stat.isreg | default(false)
+      always:
+        - name: Remove the malformed fixture
+          ansible.builtin.file:
+            path: "{{ reload_fixture_bad_rule }}"
+            state: absent
+
+    - name: Retry the same desired generation after correcting the bad rule
+      ansible.builtin.include_tasks: exercise.yml
+      vars:
+        reload_fixture_case:
+          outcome: reload
+          receiver: alternate
+          log_level: debug
+          extra_rule: present
+
+    - name: Exercise rule group admission with the restart guard enabled
+      ansible.builtin.include_tasks: exercise.yml
+      vars:
+        prometheus_restart_on_new_rule_groups: true
+        reload_fixture_case: >-
+          {{ reload_fixture_guarded_case
+             | combine({'receiver': 'alternate', 'log_level': 'debug', 'extra_rule': 'present'}) }}
+      loop:
+        - name: Add a group to the existing rule file
+          outcome: restart
+          guarded_rule_expr: vector(3)
+        - name: Edit a rule in the admitted group
+          outcome: reload
+          guarded_rule_expr: vector(4)
+        - name: Remove the admitted group
+          outcome: reload
+        - name: Converge without changes
+          outcome: unchanged
+      loop_control:
+        loop_var: reload_fixture_guarded_case
+        label: "{{ reload_fixture_guarded_case.name }}"
+
+    - name: Capture Prometheus after the hot reload cases
+      ansible.builtin.set_fact:
+        reload_fixture_before_docker_restart: "{{ reload_fixture_observation }}"
+
+    - name: Restart the fixture Docker daemon
+      ansible.builtin.systemd:
+        name: docker
+        state: restarted
+
+    - name: Observe the metrics services after Docker restarts
+      ansible.builtin.include_tasks: observe.yml
+
+    - name: Require Docker to bring the same Prometheus container back
+      ansible.builtin.assert:
+        that:
+          - reload_fixture_observation.prometheus_id == reload_fixture_before_docker_restart.prometheus_id
+          - reload_fixture_observation.prometheus_started_at != reload_fixture_before_docker_restart.prometheus_started_at
+          - reload_fixture_observation.prometheus_config == reload_fixture_before_docker_restart.prometheus_config
+          - reload_fixture_observation.prometheus_rule_names == reload_fixture_before_docker_restart.prometheus_rule_names

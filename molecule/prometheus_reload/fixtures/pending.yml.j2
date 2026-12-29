@@ -1,0 +1,14 @@
+groups:
+  - name: pending-fixture
+    interval: 1s
+    rules:
+      - alert: ReloadFixturePending
+        expr: vector(1)
+        for: 8760h
+{% if reload_fixture_guarded_rule_expr | default('') %}
+  - name: guarded-fixture
+    interval: 1s
+    rules:
+      - record: reload_fixture_guarded
+        expr: {{ reload_fixture_guarded_rule_expr }}
+{% endif %}

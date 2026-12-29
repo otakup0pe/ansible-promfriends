@@ -1,4 +1,4 @@
-.PHONY: lint test test-selection test-prune test-sweep test-alertmanager test-cadvisor test-delivery test-container-context test-node test-ubuntu2204 test-ubuntu2404 test-debian12 test-debian13 test-all clean distclean
+.PHONY: lint test test-selection test-prune test-sweep test-alertmanager test-cadvisor test-delivery test-container-context test-prometheus-reload test-node test-ubuntu2204 test-ubuntu2404 test-debian12 test-debian13 test-all clean distclean
 
 VENV := .venv
 BIN := $(VENV)/bin
@@ -42,6 +42,10 @@ test-delivery: $(VENV)
 
 test-container-context: $(VENV)
 	MOLECULE_OS=$(CONTAINER_CONTEXT_OS) MOLECULE_VERSION=$(CONTAINER_CONTEXT_VERSION) $(BIN)/molecule test -s container_context
+
+# This scenario shares the nested Docker fixture's loopback port 2376.
+test-prometheus-reload: $(VENV)
+	MOLECULE_OS=$(CONTAINER_CONTEXT_OS) MOLECULE_VERSION=$(CONTAINER_CONTEXT_VERSION) $(BIN)/molecule test -s prometheus_reload
 
 test-node: $(VENV)
 	MOLECULE_OS=$(NODE_OS) MOLECULE_VERSION=$(NODE_VERSION) $(BIN)/molecule test -s default

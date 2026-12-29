@@ -1,0 +1,97 @@
+---
+- name: "read live Prometheus rule groups"
+  ansible.builtin.uri:
+    url: "{{_promfriends_reload_url}}/api/v1/rules?exclude_alerts=true"
+  register: _promfriends_live_rules
+  failed_when: >-
+    _promfriends_live_rules.status | default(0) != 200
+    or _promfriends_live_rules.json.status | default('') != 'success'
+    or _promfriends_live_rules.json.data.groups | default(none) is not sequence
+    or _promfriends_live_rules.json.data.groups is string
+    or _promfriends_live_rules.json.data.groups is mapping
+  no_log: true
+
+- name: "read completed restore attempts in the running Prometheus"
+  ansible.builtin.uri:
+    url: "{{_promfriends_reload_url}}/metrics"
+    return_content: true
+  register: _promfriends_restore_attempts
+  no_log: true
+
+- name: "find files in the Prometheus rule glob"
+  ansible.builtin.find:
+    paths: "{{promfriends_config_path}}"
+    patterns: "*_rule.yml"
+    file_type: "any"
+    hidden: true
+  register: _promfriends_restore_rule_files
+
+- name: "read the validated Prometheus rule groups"
+  ansible.builtin.slurp:
+    src: "{{item.path}}"
+  loop: "{{_promfriends_restore_rule_files.files}}"
+  register: _promfriends_restore_rules
+  no_log: true
+
+- name: "identify groups that need a Prometheus startup"
+  ansible.builtin.set_fact:
+    _promfriends_restore_requires_restart: >-
+      {{ (_promfriends_desired_groups | difference(_promfriends_loaded_groups) | length > 0)
+         or (_promfriends_desired_groups | map('join', ';')
+             | difference(_promfriends_restored_groups) | length > 0) }}
+  vars:
+    _promfriends_desired_groups: >-
+      {%- set keys = [] -%}
+      {%- for rule_file in _promfriends_restore_rules.results -%}
+        {%- set file = '/etc/prometheus/' ~ (rule_file.source | basename) -%}
+        {%- set rules = rule_file.content | b64decode | from_yaml | default({}, true) -%}
+        {%- for group in rules.groups | default([], true) -%}
+          {%- set _ = keys.append([file, group.name]) -%}
+        {%- endfor -%}
+      {%- endfor -%}
+      {{ keys }}
+    _promfriends_loaded_groups: "{{_promfriends_live_rules.json.data.groups | json_query('[].[file, name]')}}"
+    _promfriends_restore_label_pattern: '(?m)^prometheus_rule_group_last_restore_duration_seconds\{rule_group=("(?:[^"\\]|\\.)*")\}\s'
+    _promfriends_restored_groups: >-
+      {{ _promfriends_restore_attempts.content | regex_findall(_promfriends_restore_label_pattern)
+         | map('from_json') | list }}
+  no_log: true
+
+# The running binary can only restore these groups by loading them at startup.
+- name: "restart Prometheus to restore the requested rule groups"
+  when: _promfriends_restore_requires_restart | bool
+  block:
+    - name: "restart the reconciled Prometheus container"
+      ansible.builtin.uri:
+        url: "{{_promfriends_restore_container_url}}/restart"
+        method: "POST"
+        status_code: 204
+      changed_when: true
+
+    - name: "verify the container entered a new process lifetime"
+      ansible.builtin.uri:
+        url: "{{_promfriends_restore_container_url}}/json"
+      register: _promfriends_restore_restart
+      until:
+        - _promfriends_restore_restart.status | default(0) == 200
+        - _promfriends_restore_restart.json.State.Running | default(false)
+        - _promfriends_restore_restart.json.State.StartedAt != _promfriends_reload_started_at
+      retries: 15
+      delay: 1
+      no_log: true
+
+    - name: "record the verified Prometheus process start"
+      ansible.builtin.set_fact:
+        _promfriends_reload_started_at: "{{_promfriends_restore_restart.json.State.StartedAt}}"
+        _promfriends_reload_restarted: true
+  vars:
+    _promfriends_restore_container_url: >-
+      https://{{promfriends_docker_host}}:2376/containers/{{_promfriends_container_after.container.Id}}
+  become: false
+  delegate_to: "localhost"
+  module_defaults:
+    ansible.builtin.uri:
+      ca_path: "{{promfriends_docker_cacert_path}}"
+      client_cert: "{{promfriends_docker_cert_path}}"
+      client_key: "{{promfriends_docker_key_path}}"
+      use_proxy: false

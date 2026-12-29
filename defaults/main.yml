@@ -31,6 +31,8 @@ prometheus_scrape_timeout: "5s"
 prometheus_retention_time: "336h"
 prometheus_file_shrink_ratio: "0.1"
 prometheus_log_level: "info"
+# All active groups must have a startup restore attempt when monitoring it.
+prometheus_restart_on_new_rule_groups: false
 # Preserve restored alert dwell for rules whose `for` is at least this long.
 prometheus_for_grace_period: "10m"
 prometheus_port: "9090"

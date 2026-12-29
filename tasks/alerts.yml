@@ -32,10 +32,13 @@
         - _promfriends_docker_available|default(false)
         - _alertmanager_info.exists|default(false)
 
-    - name: "remove alertmanager config"
+    - name: "remove alertmanager configs"
       file:
-        path: "{{promfriends_config_path}}/alertmanager.yml"
+        path: "{{item}}"
         state: "absent"
+      loop:
+        - "{{promfriends_config_path}}/alertmanager.yml"
+        - "{{promfriends_config_path}}/alertmanager-config"
   when: '"alerts" not in promfriends_contexts|default([])'
 
 - block:
@@ -47,16 +50,25 @@
         mode: "0770"
         state: "directory"
 
+    # A directory mount exposes atomic template replacements to a running container.
+    - name: "create alertmanager config directory"
+      file:
+        path: "{{_alertmanager_config_directory}}"
+        owner: "{{prometheus_container_user}}"
+        group: "{{prometheus_container_group}}"
+        mode: "0750"
+        state: "directory"
+
     # Rendered receivers may contain credentials.
     - name: "generate alertmanager configuration"
       template:
         src: "alertmanager.yml.j2"
-        dest: "{{promfriends_config_path}}/alertmanager.yml"
+        dest: "{{_alertmanager_config_directory}}/alertmanager.yml"
         owner: "{{prometheus_container_user}}"
         group: "{{prometheus_container_group}}"
         mode: "0640"
-      register: alertmanager_config
       no_log: "{{ ansible_verbosity|int < 4 }}"
+      register: alertmanager_config
 
     - name: "generate alertmanager cluster tls config"
       template:
@@ -79,9 +91,10 @@
       vars:
         context: "alertmanager"
         image: "{{alertmanager_image}}"
+        promfriends_reload_enabled: true
         publish: "{{alertmanager_publish + (alertmanager_cluster_publish if alertmanager_cluster_peers | length > 0 else [])}}"
         use_command: >-
-          --config.file=/alertmanager.yml
+          --config.file=/etc/alertmanager/alertmanager.yml
           --web.config.file=/web_config.yml
           --web.listen-address={{prometheus_address}}:{{alertmanager_port}}
           --web.external-url={{alertmanager_external_url}}
@@ -89,17 +102,31 @@
           --data.retention={{alertmanager_retention}}{{ ' ' ~ _alertmanager_cluster_args if _alertmanager_cluster_args else '' }}
         volume: >-
           {{ [promfriends_config_path ~ '/web_config.yml:/web_config.yml:ro',
-              promfriends_config_path ~ '/alertmanager.yml:/alertmanager.yml:ro',
+              _alertmanager_config_directory ~ ':/etc/alertmanager:ro',
               alertmanager_data_path ~ ':/data:rw',
               promfriends_config_path ~ '/server.crt:/server.crt:ro',
               promfriends_config_path ~ '/server.key:/server.key:ro',
               promfriends_config_path ~ '/ca.crt:/ca.crt:ro']
              + _alertmanager_extra_volumes }}
-        changed: "{{alertmanager_config.changed|default(false) or alertmanager_cluster_tls_config.changed|default(false) or promfriends_certs_changed}}"
+        changed: >-
+          {{ alertmanager_cluster_tls_config.changed | default(false)
+             or promfriends_certs_changed
+             or promfriends_web_config.changed | default(false) }}
+
+    - include_tasks: "reload.yml"
+      vars:
+        promfriends_reload_component: "alertmanager"
+        promfriends_reload_directory: "{{_alertmanager_config_directory}}"
+        promfriends_reload_patterns:
+          - "alertmanager.yml"
+        promfriends_reload_port: "{{alertmanager_port}}"
+        promfriends_reload_route_prefix: "{{_alertmanager_route_prefix}}"
+        promfriends_reload_files_changed: "{{alertmanager_config.changed | default(false)}}"
+      when: not ansible_check_mode
 
     - name: "ensure alertmanager container is running"
       uri:
-        url: "https://{{inventory_hostname}}:{{alertmanager_port}}/"
+        url: "https://{{inventory_hostname}}:{{alertmanager_port}}{{_alertmanager_route_prefix}}/"
         ca_path: "{{promfriends_config_path}}/ca.crt"
         client_cert: "{{promfriends_config_path}}/server.crt"
         client_key: "{{promfriends_config_path}}/server.key"
@@ -107,4 +134,12 @@
       until: alertmanager_status.status == 200
       retries: 5
       delay: 10
+
+    - name: "remove legacy single-file alertmanager config after readiness"
+      file:
+        path: "{{promfriends_config_path}}/alertmanager.yml"
+        state: "absent"
+  vars:
+    _alertmanager_config_directory: "{{promfriends_config_path}}/alertmanager-config"
+    _alertmanager_route_prefix: "{{ (alertmanager_external_url | urlsplit('path')).rstrip('/') }}"
   when: '"alerts" in promfriends_contexts|default([])'

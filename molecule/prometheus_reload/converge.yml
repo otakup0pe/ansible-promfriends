@@ -1,0 +1,8 @@
+---
+- name: Converge Prometheus and Alertmanager with a pending test rule
+  hosts: all
+  become: true
+  vars_files:
+    - vars.yml
+  roles:
+    - role: "{{ reload_fixture_role }}"

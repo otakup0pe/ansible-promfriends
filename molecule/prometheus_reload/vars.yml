@@ -1,0 +1,25 @@
+---
+reload_fixture_role: "{{ lookup('env', 'MOLECULE_PROJECT_DIRECTORY') | basename }}"
+reload_fixture_ephemeral: "{{ lookup('env', 'MOLECULE_EPHEMERAL_DIRECTORY') }}"
+reload_fixture_config: /opt/prometheus/etc
+reload_fixture_pending_template: "{{ playbook_dir }}/fixtures/pending.yml.j2"
+reload_fixture_extra_template: "{{ playbook_dir }}/fixtures/extra.yml.j2"
+reload_fixture_prometheus_url: "https://localhost:9090"
+reload_fixture_alertmanager_url: "https://localhost:9093"
+promfriends_contexts: [core, alerts]
+promfriends_docker_host: "127.0.0.1"
+promfriends_docker_cacert_path: "{{ reload_fixture_ephemeral }}/docker-certs/ca.pem"
+promfriends_docker_key_path: "{{ reload_fixture_ephemeral }}/docker-certs/key.pem"
+promfriends_docker_cert_path: "{{ reload_fixture_ephemeral }}/docker-certs/cert.pem"
+promfriends_cache_path: "{{ reload_fixture_ephemeral }}/cache"
+promfriends_site_configs: []
+promfriends_rule_configs:
+  - template: "{{ reload_fixture_pending_template }}"
+prometheus_scrape_interval: 15s
+prometheus_log_level: info
+promnode_pkg_exporter: false
+alertmanager_receivers:
+  - name: alternate
+alertmanager_routes:
+  - receiver: alternate
+alertmanager_root_receiver: nothing

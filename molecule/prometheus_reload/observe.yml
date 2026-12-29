@@ -1,0 +1,82 @@
+---
+- name: Inspect the running containers through the fixture Docker API
+  community.docker.docker_container_info:
+    name: "{{ item }}"
+    docker_host: "tcp://{{ promfriends_docker_host }}:2376"
+    ca_cert: "{{ promfriends_docker_cacert_path }}"
+    client_key: "{{ promfriends_docker_key_path }}"
+    client_cert: "{{ promfriends_docker_cert_path }}"
+    tls_hostname: "{{ promfriends_docker_host }}"
+    validate_certs: true
+  delegate_to: localhost
+  become: false
+  loop: [prometheus, alertmanager]
+  register: reload_fixture_containers
+
+- name: Read the live state of both metrics services
+  module_defaults:
+    ansible.builtin.uri:
+      ca_path: "{{ reload_fixture_config }}/ca.crt"
+      client_cert: "{{ reload_fixture_config }}/server.crt"
+      client_key: "{{ reload_fixture_config }}/server.key"
+      return_content: true
+      use_proxy: false
+  block:
+    - name: Wait until the test alert is pending
+      ansible.builtin.uri:
+        url: "{{ reload_fixture_prometheus_url }}/api/v1/alerts"
+      register: reload_fixture_alerts
+      until: >-
+        reload_fixture_alerts.status == 200
+        and (reload_fixture_alerts.json.data.alerts
+             | selectattr('labels.alertname', 'eq', 'ReloadFixturePending')
+             | selectattr('state', 'eq', 'pending') | list | length == 1)
+      retries: 30
+      delay: 1
+
+    - name: Read the loaded Prometheus config, rules, and reload metrics
+      ansible.builtin.uri:
+        url: "{{ reload_fixture_prometheus_url }}{{ item }}"
+      loop:
+        - /api/v1/status/config
+        - /api/v1/rules
+        - /metrics
+      register: reload_fixture_prometheus
+
+    - name: Read the loaded Alertmanager config
+      ansible.builtin.uri:
+        url: "{{ reload_fixture_alertmanager_url }}/api/v2/status"
+      register: reload_fixture_alertmanager
+
+- name: Require ready services and a successful last Prometheus load
+  ansible.builtin.assert:
+    that:
+      - reload_fixture_containers.results[0].container.State.Running
+      - reload_fixture_containers.results[1].container.State.Running
+      - reload_fixture_prometheus.results[0].json.status == 'success'
+      - reload_fixture_prometheus.results[1].json.status == 'success'
+      - >-
+        reload_fixture_prometheus.results[2].content
+        | regex_findall('(?m)^prometheus_config_last_reload_successful 1(?:\.0)?$')
+        | length == 1
+
+- name: Capture container identity and loaded generation
+  ansible.builtin.set_fact:
+    reload_fixture_observation:
+      prometheus_id: "{{ reload_fixture_containers.results[0].container.Id }}"
+      prometheus_started_at: "{{ reload_fixture_containers.results[0].container.State.StartedAt }}"
+      prometheus_argv: "{{ reload_fixture_containers.results[0].container.Config.Cmd }}"
+      prometheus_config: "{{ reload_fixture_prometheus.results[0].json.data.yaml | from_yaml }}"
+      prometheus_rule_names: >-
+        {{ reload_fixture_prometheus.results[1].json.data.groups
+           | map(attribute='rules') | flatten | map(attribute='name') | sort }}
+      prometheus_reload_at: >-
+        {{ reload_fixture_prometheus.results[2].content
+           | regex_findall('(?m)^prometheus_config_last_reload_success_timestamp_seconds ([0-9.eE+-]+)$')
+           | first | float }}
+      pending_since: >-
+        {{ (reload_fixture_alerts.json.data.alerts
+            | selectattr('labels.alertname', 'eq', 'ReloadFixturePending') | first).activeAt }}
+      alertmanager_id: "{{ reload_fixture_containers.results[1].container.Id }}"
+      alertmanager_started_at: "{{ reload_fixture_containers.results[1].container.State.StartedAt }}"
+      alertmanager_receiver: "{{ (reload_fixture_alertmanager.json.config.original | from_yaml).route.receiver }}"
